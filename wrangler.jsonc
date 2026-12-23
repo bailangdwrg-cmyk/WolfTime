@@ -1,0 +1,34 @@
+{
+  "name": "wolftime-private",
+  "main": "longterm/worker.mjs",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./longterm/public",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/auth/*",
+      "/api/*"
+    ]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SESSIONS",
+        "class_name": "SessionStore"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "SessionStore"
+      ]
+    }
+  ],
+  "observability": {
+    "enabled": false
+  },
+  "keep_vars": true,
+  "preview_urls": false
+}
