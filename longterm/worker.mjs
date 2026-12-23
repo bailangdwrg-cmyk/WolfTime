@@ -17,7 +17,7 @@ function isMutation(req){return req.method==="POST"||req.method==="PATCH"}
 function permitted(req,origin){return req.headers.get("Origin")===origin}
 function configured(e){return typeof e.APP_ORIGIN==="string"&&/^https:\/\/[a-z0-9.-]+$/i.test(e.APP_ORIGIN)&&!!e.GOOGLE_CLIENT_ID&&!!e.GOOGLE_CLIENT_SECRET&&!!e.OWNER_EMAIL}
 function validEvent(method,path,body){if(!body||typeof body!=="object"||Array.isArray(body))return false;const allowed=new Set(["summary","description","extendedProperties","start","end","reminders",...(method==="POST"?["id"]:[])]);if(!Object.keys(body).length||Object.keys(body).some(k=>!allowed.has(k)))return false;if(method==="POST")return path==="/api/events"&&typeof body.id==="string"&&/^[a-v0-9]{5,1024}$/.test(body.id)&&!!body.start&&!!body.end&&typeof body.summary==="string";return method==="PATCH"&&path!=="/api/events"}
-async function googleToken(env,params){const r=await fetch("https://oauth2.googleapis.com/token",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({client_id:env.GOOGLE_CLIENT_ID,client_secret:env.GOOGLE_CLIENT_SECRET,...params}),redirect:"error"});const data=await r.json().catch(()=>({}));if(!r.ok||!data.access_token){const e=new Error("Google 授权暂不可用");e.invalid=data.error==="invalid_grant";throw e}return data}
+async function googleToken(env,params){let r;try{r=await fetch("https://oauth2.googleapis.com/token",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({client_id:env.GOOGLE_CLIENT_ID.trim(),client_secret:env.GOOGLE_CLIENT_SECRET.trim(),...params}).toString(),redirect:"error"})}catch{const e=new Error("Google token endpoint unavailable");e.safeCode="token_network";throw e}const data=await r.json().catch(()=>({}));if(!r.ok||!data.access_token){const e=new Error("Google 授权暂不可用");e.invalid=data.error==="invalid_grant";e.safeCode=["invalid_client","invalid_grant","unauthorized_client","invalid_request","invalid_scope","redirect_uri_mismatch"].includes(data.error)?"token_"+data.error:"token_http_"+(r.status>=400&&r.status<=599?r.status:502);throw e}return data}
 export class SessionStore {
  constructor(state,env){this.state=state;this.env=env;this.inflight=new Map()}
  async session(req){const id=readCookie(req,SC);if(!id)return null;const k=await key(id),s=await this.state.storage.get(k);if(!s||s.until<=Date.now()){if(s)await this.state.storage.delete(k);return null}return {id,k,s}}
@@ -32,19 +32,23 @@ export class SessionStore {
    const state=random(),verifier=random();await store.put("oauth:"+state,{verifier,until:Date.now()+STATE_TTL});
    // Clean expired records during a new login; no periodic background work.
    const records=await store.list({limit:100});for(const [k,v] of records)if(v.until<=Date.now())await store.delete(k);
-   const g=new URL("https://accounts.google.com/o/oauth2/v2/auth");g.search=new URLSearchParams({client_id:env.GOOGLE_CLIENT_ID,redirect_uri:env.APP_ORIGIN+"/auth/callback",response_type:"code",scope:SCOPE,access_type:"offline",prompt:"consent",state,code_challenge:await challenge(verifier),code_challenge_method:"S256",login_hint:env.OWNER_EMAIL}).toString();return redirect(g.toString(),[cookie(OC,state,600)])
+   const g=new URL("https://accounts.google.com/o/oauth2/v2/auth");g.search=new URLSearchParams({client_id:env.GOOGLE_CLIENT_ID.trim(),redirect_uri:env.APP_ORIGIN+"/auth/callback",response_type:"code",scope:SCOPE,access_type:"offline",prompt:"consent",state,code_challenge:await challenge(verifier),code_challenge_method:"S256",login_hint:env.OWNER_EMAIL}).toString();return redirect(g.toString(),[cookie(OC,state,600)])
   }
   if(p==="/auth/callback"&&req.method==="GET"){
    const state=readCookie(req,OC),clear=cookie(OC,"",0);if(!state||url.searchParams.get("state")!==state)return redirect("/?auth=state_error",[clear]);
    const entry=await store.transaction(async tx=>{const v=await tx.get("oauth:"+state);await tx.delete("oauth:"+state);return v});
    if(!entry||entry.until<=Date.now()||!url.searchParams.get("code")||url.searchParams.has("error"))return redirect("/?auth=cancelled",[clear]);
-   try{const t=await googleToken(env,{grant_type:"authorization_code",code:url.searchParams.get("code"),redirect_uri:env.APP_ORIGIN+"/auth/callback",code_verifier:entry.verifier});
-    const u=await fetch("https://openidconnect.googleapis.com/v1/userinfo",{headers:{Authorization:"Bearer "+t.access_token},redirect:"error"});const profile=await u.json();
-    if(!u.ok||profile.email_verified!==true||String(profile.email).toLowerCase()!==env.OWNER_EMAIL.trim().toLowerCase()||!t.refresh_token||!String(t.scope||"").split(" ").includes("https://www.googleapis.com/auth/calendar.events"))return redirect("/?auth=account_or_scope",[clear]);
+   let stage="token_unknown";try{const t=await googleToken(env,{grant_type:"authorization_code",code:url.searchParams.get("code"),redirect_uri:env.APP_ORIGIN+"/auth/callback",code_verifier:entry.verifier});
+    stage="profile_network";const u=await fetch("https://openidconnect.googleapis.com/v1/userinfo",{headers:{Authorization:"Bearer "+t.access_token},redirect:"error"});stage="profile_response";const profile=await u.json();
+    if(!u.ok)return redirect("/?auth=profile_http",[clear]);
+    if(profile.email_verified!==true||String(profile.email).toLowerCase()!==env.OWNER_EMAIL.trim().toLowerCase())return redirect("/?auth=owner_mismatch",[clear]);
+    if(!t.refresh_token)return redirect("/?auth=refresh_missing",[clear]);
+    if(!String(t.scope||"").split(" ").includes("https://www.googleapis.com/auth/calendar.events"))return redirect("/?auth=scope_missing",[clear]);
+    stage="session_storage";
     const id=random(),now=Date.now(),previous=await this.session(req);if(previous)await store.delete(previous.k);
     await store.put(await key(id),{refresh:t.refresh_token,access:t.access_token,accessUntil:now+Number(t.expires_in||3600)*1000,until:now+TTL,touched:now});
-    return redirect("/",[clear,cookie(SC,id,TTL/1000)])
-   }catch{return redirect("/?auth=exchange_error",[clear])}
+    stage="session_cookie";return redirect("/",[clear,cookie(SC,id,TTL/1000)])
+   }catch(e){const code=stage==="token_unknown"&&typeof e?.safeCode==="string"&&/^token_(?:invalid_client|invalid_grant|unauthorized_client|invalid_request|invalid_scope|redirect_uri_mismatch|network|http_[45][0-9]{2})$/.test(e.safeCode)?e.safeCode:stage;return redirect("/?auth="+code,[clear])}
   }
   if(p==="/auth/session"&&req.method==="GET"){const a=await this.session(req);if(!a)return json({connected:false});const extra={};if(Date.now()-a.s.touched>DAY){const renewed=await store.transaction(async tx=>{const v=await tx.get(a.k);if(!v||v.until<=Date.now())return false;v.touched=Date.now();v.until=v.touched+TTL;await tx.put(a.k,v);return true});if(!renewed)return json({connected:false});extra["Set-Cookie"]=cookie(SC,a.id,TTL/1000)}return json({connected:true},200,extra)}
   if(p==="/auth/logout"&&req.method==="POST"){if(!permitted(req,env.APP_ORIGIN))return fail(403,"请求来源不允许");const a=await this.session(req);if(a)await store.delete(a.k);return json({connected:false},200,{"Set-Cookie":cookie(SC,"",0)})}
@@ -59,4 +63,4 @@ export class SessionStore {
   return new Response(response.body,{status:response.status,headers:{...headers,"Content-Type":response.headers.get("Content-Type")||"application/json"}})
  }
 }
-export default {async fetch(req,env){const p=new URL(req.url).pathname;if(p.startsWith("/auth/")||p.startsWith("/api/")){if(req.headers.get("Sec-Fetch-Site")==="cross-site"&&!["/auth/start","/auth/callback"].includes(p))return fail(403,"请求来源不允许");return env.SESSIONS.get(env.SESSIONS.idFromName("owner")).fetch(req)}return env.ASSETS.fetch(req)}};
+export default {async fetch(req,env){const p=new URL(req.url).pathname;if(p==="/auth/version"&&req.method==="GET")return json({version:"longterm-diagnostic-1"});if(p.startsWith("/auth/")||p.startsWith("/api/")){if(req.headers.get("Sec-Fetch-Site")==="cross-site"&&!["/auth/start","/auth/callback"].includes(p))return fail(403,"请求来源不允许");return env.SESSIONS.get(env.SESSIONS.idFromName("owner")).fetch(req)}return env.ASSETS.fetch(req)}};
